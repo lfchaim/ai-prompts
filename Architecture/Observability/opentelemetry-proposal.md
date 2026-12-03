@@ -304,6 +304,7 @@ Propagar contexto W3C Trace Context (`traceparent` e, quando aplicável, `traces
 
 ## 8. Diagrama Mermaid
 
+```mermaid
 flowchart LR
   subgraph K8S[Cluster Kubernetes]
     A[Aplicação com SDK ou auto-instrumentação]
@@ -324,6 +325,7 @@ flowchart LR
   SEC -.protege.-> G
   CAT[Catálogo: serviço, ambiente, dono e criticidade] -.contexto padronizado.-> A
   CAT -.enriquecimento/validação.-> G
+```
 
 ## 9. Governança e responsabilidades
 
@@ -361,6 +363,14 @@ Toda exceção deve registrar motivo, responsável, risco aceito, prazo de revis
 
 ## 12. Glossário rápido
 
-**Endpoint:** endereço de recepção da telemetria. **OTLP:** protocolo de exportação OpenTelemetry. **Collector:** componente que recebe, processa e exporta dados. **Trace:** percurso de uma operação distribuída; contém spans. **Span:** unidade de trabalho com duração e contexto. **Métrica:** medição agregável ao longo do tempo. **Log:** registro de evento. **Sampling:** seleção de traces a registrar/exportar. **Cardinalidade:** quantidade de combinações distintas de valores de atributos, relevante para custo e desempenho.
+**Endpoint:** endereço de recepção da telemetria. 
+**OTLP:** protocolo de exportação OpenTelemetry. 
+**Collector:** componente que recebe, processa e exporta dados. 
+**Trace:** percurso de uma operação distribuída; contém spans. 
+**Span:** unidade de trabalho com duração e contexto. 
+**Métrica:** medição agregável ao longo do tempo. 
+**Log:** registro de evento. 
+**Sampling:** seleção de traces a registrar/exportar. 
+**Cardinalidade:** quantidade de combinações distintas de valores de atributos, relevante para custo e desempenho.
 
 ---
