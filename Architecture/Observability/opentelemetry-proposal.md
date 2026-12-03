@@ -373,4 +373,427 @@ Toda exceção deve registrar motivo, responsável, risco aceito, prazo de revis
 **Sampling:** seleção de traces a registrar/exportar. 
 **Cardinalidade:** quantidade de combinações distintas de valores de atributos, relevante para custo e desempenho.
 
+# Adapta
+# Estratégia de Integração do OpenTelemetry
+
+**Agent em Kubernetes × OTLP direto para aplicações sem agent**
+
+| | |
+|---|---|
+| **Público-alvo** | Gestão de TI, Desenvolvedores, PMOs e Infraestrutura |
+| **Elaboração** | Arquiteto DevOps |
+| **Data** | 3 de dezembro de 2026 |
+| **Classificação** | Uso interno |
+
+---
+
+## Sumário
+
+1. [Visão geral da estratégia](#1-visão-geral-da-estratégia)
+2. [Integração via agent em Kubernetes](#2-integração-via-agent-em-kubernetes)
+3. [Integração via OTLP para aplicações sem agent](#3-integração-via-otlp-para-aplicações-sem-agent)
+4. [Comparação entre as abordagens](#4-comparação-entre-as-abordagens)
+5. [Detalhamento dos tópicos obrigatórios](#5-detalhamento-dos-tópicos-obrigatórios)
+6. [Diagrama Mermaid da arquitetura](#6-diagrama-mermaid-da-arquitetura)
+7. [Recomendações finais](#7-recomendações-finais)
+
+---
+
+## 1. Visão geral da estratégia
+
+A organização adota **OpenTelemetry (OTel) como camada única de instrumentação e transporte**, com o Collector como ponto central de controle. A instrumentação (SDK, auto-instrumentação, eBPF) e o destino final (APM, tracing, logs, métricas) deixam de ser acoplados: o aplicativo só precisa falar **OTLP**, e o Collector decide enriquecimento, amostragem, roteamento e credenciais.
+
+Para públicos não técnicos: pensem no Collector como o **"hub logístico"** da telemetria. O aplicativo apenas entrega o pacote no ponto mais próximo; o hub etiqueta, filtra, agrupa, descarta o que não interessa e encaminha para os destinos corretos. Isso evita que cada time resolva sozinho endereço, senha, formato e volume de dados.
+
+A estratégia tem **duas rotas de entrada**, que convergem no mesmo Collector de gateway:
+
+| Rota | Descrição |
+|---|---|
+| **A — Agent em Kubernetes** | Collector em DaemonSet ou sidecar + injeção de auto-instrumentação pelo OpenTelemetry Operator. Aplica-se a cargas no cluster, incluindo aplicações legadas que não podem ser alteradas. |
+| **B — OTLP direto (sem agent)** | Nenhum componente local: o SDK da aplicação exporta OTLP por TLS. Aplica-se a serverless, PaaS gerenciado, VMs, appliances, mainframe, parceiros e ambientes com política que proíbe sidecar. |
+
+### Princípios que valem para as duas rotas
+
+1. **Contrato único:** OTLP (gRPC ou HTTP/protobuf) é o único protocolo aceito na borda. Protocolos legados (Zipkin, Jaeger) são convertidos no Collector e descontinuados.
+2. **Contexto padronizado:** `service.name`, `service.namespace`, `deployment.environment` e `service.version` são obrigatórios em 100% dos sinais.
+3. **Credenciais centralizadas:** chaves de backend existem apenas no Collector (ou em secret manager lido por ele), nunca no código da aplicação.
+4. **Amostragem em duas camadas:** decisão probabilística no SDK (proteção de volume) e decisão por política no gateway (retenção de erros e outliers).
+5. **Sem exposição pública de portas internas:** 4317/4318 nunca acessíveis fora do cluster; a única entrada externa é 443 com TLS e autenticação.
+
+---
+
+## 2. Integração via agent em Kubernetes
+
+### 2.1 Arquitetura de referência
+
+O padrão consolidado é de **dois níveis** de Collector:
+
+- **Nível 1 — Agent (DaemonSet):** um pod por nó, recebe a telemetria dos pods daquele nó, coleta métricas de infraestrutura (kubelet, cadvisor, host) e logs de arquivo, e aplica o enriquecimento de contexto Kubernetes.
+- **Nível 2 — Gateway (Deployment/StatefulSet):** poucas réplicas, recebe de todos os agents, aplica políticas globais (amostragem por tail, redaction de PII, roteamento multi-backend) e exporta para os destinos.
+- **Sidecar** é usado apenas em casos específicos: isolamento multi-tenant rígido, aplicações que exigem `localhost` sem `hostPort`, ou times que precisam de configuração própria.
+
+A instrumentação é injetada pelo **OpenTelemetry Operator**, via CRD `Instrumentation` (`opentelemetry.io/v1beta1`) e mutating webhook: o pod recebe um init container com o agente/SDK da linguagem, sem alteração da imagem da aplicação. Linguagens com suporte a auto-instrumentação incluem Java, Node.js, Python, .NET e, para Go, injeção via eBPF ou instrumentação manual. Aplicações nativas em OTel podem dispensar a injeção e exportar diretamente ao DaemonSet.
+
+### 2.2 Cenários de uso
+
+- Aplicações já no cluster que precisam de tracing sem retrabalho de código.
+- Ambientes com exigência de enriquecimento automático (namespace, deployment, node, conta cloud).
+- Necessidade de **tail sampling** — reter 100% dos erros e descartar volume saudável.
+- Múltiplos backends simultâneos (APM comercial + storage próprio + SIEM).
+- Aplicações legadas (Java antigo, .NET Framework em container, Apache/Nginx) sem acesso a build.
+
+### 2.3 Vantagens
+
+- Zero ou mínimo esforço de código por serviço.
+- Contexto de infraestrutura padronizado e consistente — base para agrupamento confiável.
+- Credenciais de backend concentradas no Collector, com rotação única.
+- Buffer, retry e fila em disco absorvem indisponibilidade do backend.
+- Mudança de destino, sampling ou redaction sem redeploy das aplicações.
+- Coleta de sinais que a aplicação não gera (métricas de nó, eventos, logs de container).
+
+### 2.4 Limitações
+
+- Restrito a Kubernetes; não resolve serverless, VMs ou parceiros externos.
+- O Operator é um componente crítico: falha de webhook impacta admissão de pods — exige réplicas, PDB e monitoração.
+- Overhead de CPU/memória por nó e por sidecar (quando adotado).
+- Suporte de auto-instrumentação varia por linguagem e versão de runtime.
+- Exige RBAC ampliado para o Collector (leitura de pods, namespaces, nodes, replicasets).
+- Aprovação de segurança necessária para containers com privilégios/eBPF.
+
+---
+
+## 3. Integração via OTLP para aplicações sem agent
+
+### 3.1 Arquitetura de referência
+
+A aplicação carrega o SDK OTel (ou instrumentação manual) e exporta OTLP diretamente para um **endpoint regional** — preferencialmente um Collector de gateway compartilhado, e não o backend final. O gateway continua sendo o ponto de normalização, autenticação de tenant, amostragem e roteamento. Quando o Collector não é viável, o endpoint do fornecedor é usado como exceção documentada.
+
+### 3.2 Cenários de uso
+
+- Funções serverless (AWS Lambda, Cloud Run, Azure Functions) com ciclo de vida curto.
+- PaaS gerenciado e buildpacks sem controle de sidecar.
+- VMs, Windows/IIS, appliances de fornecedor, mainframe e sistemas de parceiros.
+- Ambientes com política que proíbe agentes no host ou containers privilegiados.
+- Serviços em nuvens/regiões onde não há cluster gerenciado pela plataforma central.
+
+### 3.3 Vantagens
+
+- Cobertura universal: funciona onde não há Kubernetes nem permissão de instalação.
+- Caminho curto e previsível: menos saltos, menor latência de exportação.
+- Sem privilégios de cluster; onboarding rápido (uma variável de ambiente e um secret).
+- Autonomia do time dono do serviço sobre a própria telemetria.
+- Custo operacional baixo em cenários pequenos ou efêmeros.
+
+### 3.4 Limitações
+
+- **Sem enriquecimento automático:** o contexto depende inteiramente do que a aplicação declarar.
+- Credencial de escrita distribuída para cada aplicação — superfície de risco maior, exige rotação e escopo por tenant.
+- Sem tail sampling local: a decisão é head sampling por instância, ou agregada apenas se passar pelo gateway.
+- Buffer, retry e fila vivem no processo da aplicação (memória disputada com o negócio).
+- Deriva de configuração: cada deploy pode sobrescrever `service.name` ou ambiente.
+- Risco de explosão de cardinalidade sem validação central.
+- Em serverless, risco de perda de dados no congelamento da função — exige flush explícito.
+
+---
+
+## 4. Comparação entre as abordagens
+
+| Critério | Agent em Kubernetes | OTLP direto (sem agent) |
+|---|---|---|
+| **Escopo** | Cargas no cluster | Serverless, PaaS, VMs, legado, parceiros |
+| **Alteração na aplicação** | Nenhuma (injeção) ou mínima | Obrigatória (SDK/instrumentação) |
+| **Endpoint** | `localhost:4317/4318` → agent → gateway | `https://otlp.<dominio>:443` (regional) |
+| **Autenticação** | mTLS interno + NetworkPolicy; API key só no gateway | TLS + token/API key/OAuth2/SigV4 por aplicação |
+| **Contexto (agrupamento)** | Automático (`k8sattributes` + `resourcedetection`) | Manual, via `OTEL_RESOURCE_ATTRIBUTES` |
+| **Erro (agrupamento)** | Detectado e preservado com consistência; tail sampling garante 100% dos erros | Depende da correta instrumentação de status/exceção |
+| **Amostragem** | Head (SDK) + tail (gateway) | Head (SDK); tail só se passar pelo gateway |
+| **Resiliência** | Fila em disco, retry e buffer no Collector | Retry em memória no processo, limitado |
+| **Credenciais** | Centralizadas, uma rotação | Distribuídas, N rotações |
+| **Overhead** | CPU/memória por nó + salto de rede interno | Overhead no processo da aplicação |
+| **Governança** | Alta (config versionada em CRD) | Média/baixa (config por deploy) |
+| **Esforço de adoção** | Médio/alto (plataforma) | Baixo por serviço, alto em governança |
+| **Melhor para** | Padronização em escala, redução de custo por amostragem | Cobertura de ambientes fora do cluster |
+
+**Leitura de decisão:** não é uma escolha excludente. A arquitetura recomendada é **agent em Kubernetes como padrão** e **OTLP direto como via de exceção controlada**, ambas convergindo no mesmo gateway — assim o contrato de contexto, autenticação e amostragem permanece único.
+
+---
+
+## 5. Detalhamento dos tópicos obrigatórios
+
+### 5.1 Endpoint
+
+| Item | Agent em Kubernetes | OTLP direto |
+|---|---|---|
+| **Ponto de entrada na aplicação** | `http://localhost:4317` (gRPC) ou `http://localhost:4318` (HTTP/protobuf) — DaemonSet via `status.hostIP`, sidecar via `localhost` | Endpoint regional do gateway ou do fornecedor |
+| **Salto interno** | `otel-agent.observability.svc.cluster.local:4317` (ou `hostPort` do nó) | Não se aplica |
+| **Salto para o gateway** | `otel-gateway.observability.svc.cluster.local:4317` com mTLS | Já é o gateway |
+| **Saída externa** | Somente do gateway: `443` + TLS | `443` + TLS, direto do ambiente de origem |
+| **Formato** | gRPC (default) ou HTTP/protobuf | HTTP/protobuf preferencial; gRPC quando há HTTP/2 persistente |
+
+Regras práticas:
+
+- Um endpoint gRPC aponta para **4317**; um endpoint HTTP/protobuf aponta para **4318** e recebe os caminhos `/v1/traces`, `/v1/metrics`, `/v1/logs`. Um endpoint incompatível é aceito no start e falha apenas na exportação — valide em pipeline.
+- **Nunca** publique 4317/4318 fora do cluster. A borda externa é 443.
+- Em serverless, prefira **HTTP/protobuf**: evita problemas de conexão HTTP/2 de vida curta e reduz cold start.
+- Use endpoints regionais para atender requisitos de residência de dados e reduzir latência/custo de egress.
+
+### 5.2 Autenticação
+
+**Agent em Kubernetes**
+
+- **Interno:** mTLS entre aplicação/agent e agent/gateway (certificados gerenciados pelo Operator ou cert-manager) + `NetworkPolicy` restringindo a origem por namespace e label. Opcionalmente `bearertokenauth` com token de ServiceAccount.
+- **RBAC:** ClusterRole para `k8sattributes` ler pods, namespaces, replicasets e nodes — privilégio mínimo, auditado.
+- **Externo:** o gateway autentica no backend com API key/OAuth2 em header, armazenada em Secret ou External Secrets/Vault; rotação em um único ponto. Saída por NAT/proxy dedicado.
+- **Resultado:** nenhuma credencial de backend circula nas aplicações.
+
+**OTLP direto**
+
+- TLS 1.2+ obrigatório, certificado válido, sem bypass de verificação.
+- Token por tenant/domínio no header, injetado em runtime via secret manager — nunca em imagem, repositório ou variável versionada.
+- Padrões conforme o destino: `Authorization: Bearer <token>`, header proprietário do fornecedor (`api-key`, `x-api-key`), **OAuth2 client credentials**, **AWS SigV4** (destinos AWS) ou identidade gerenciada (GCP/Azure).
+- mTLS com certificado de cliente para parceiros externos.
+- **Recomendação:** o token identifica o tenant e o gateway o converte em atributo de recurso (`tenant.id`), impedindo que a aplicação declare um tenant diferente do seu.
+
+```bash
+# Exemplo ilustrativo de configuração por ambiente (valores via secret manager)
+OTEL_SERVICE_NAME=checkout-api
+OTEL_RESOURCE_ATTRIBUTES=service.namespace=payments,deployment.environment=prod,service.version=2.14.0,tenant.id=acme
+OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp.sa-east-1.example.com
+OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+OTEL_EXPORTER_OTLP_COMPRESSION=gzip
+OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer ${OTLP_TOKEN}
+OTEL_TRACES_SAMPLER=parentbased_traceidratio
+OTEL_TRACES_SAMPLER_ARG=0.1
+```
+
+### 5.3 Agrupamento por Contexto e Nível de Erro
+
+Este é o ponto que determina se o painel é útil ou ruidoso. O agrupamento depende de **contexto propagado** e de **semântica de erro consistente**.
+
+**Contexto (dimensões de agrupamento)**
+
+| Dimensão | Origem no agent | Origem no OTLP direto |
+|---|---|---|
+| Serviço | `service.name` (anotação ou `Instrumentation`) | `OTEL_SERVICE_NAME` |
+| Domínio/squad | `service.namespace` | `OTEL_RESOURCE_ATTRIBUTES` |
+| Ambiente | `deployment.environment` | `OTEL_RESOURCE_ATTRIBUTES` |
+| Carga de trabalho | `k8s.namespace.name`, `k8s.deployment.name`, `k8s.pod.name`, `k8s.node.name` (k8sattributes) | Não disponível — usar `service.instance.id` e atributos próprios |
+| Conta/região cloud | `resourcedetection` (`cloud.account.id`, `cloud.region`) | Declarado manualmente |
+| Tenant | Inferido por namespace/label | Derivado do token no gateway |
+| Operação | `http.route`, `rpc.method`, `db.operation` | Igual, se a instrumentação for correta |
+
+**Propagação:** `traceparent`/`tracestate` (W3C) garantem a correlação ponta a ponta, inclusive na travessia entre cluster e ambientes sem agent. `baggage` deve ser usada com parcimônia — apenas para chaves de correlação de negócio de baixa cardinalidade (ex.: `tenant.id`, `journey.id`), nunca para dados pessoais.
+
+**Nível de erro (semântica unificada)**
+
+| Sinal | Campo canônico | Valores | Uso |
+|---|---|---|---|
+| Trace | `status.code` | `ERROR` / `UNSET` | Define falha do span |
+| Trace | `exception.type`, `exception.message` | Ex.: `TimeoutException` | Base do agrupamento de causa |
+| Trace | `http.response.status_code` | 4xx/5xx | Distingue erro de cliente e servidor |
+| Trace | `rpc.grpc.status_code` | ≠ 0 | Falha em gRPC |
+| Log | `severity_text` / `severity_number` | `ERROR`, `FATAL` | Correlação log↔trace |
+| Métrica | `error.type` | Classe da exceção | Taxa de erro por operação |
+
+**Regra de agrupamento recomendada:** agrupar por `service.namespace + service.name + deployment.environment + operação + error.type`, com `trace_id` como chave de detalhe. No agent, `k8sattributes` deve ser aplicado **antes** do tail sampling (o tail sampling reagrupa spans e perde contexto se executado antes). No OTLP direto, o gateway deve **validar e normalizar** atributos obrigatórios, rejeitando ou corrigindo (`transform`) nomes fora do padrão — caso contrário surgem "serviços fantasmas" e cardinalidade descontrolada.
+
+### 5.4 OTLP
+
+- **Transporte:** gRPC (HTTP/2, binário protobuf) ou HTTP/protobuf sobre TLS. OTLP/JSON existe, mas deve ser restrito a depuração — custo de serialização e volume muito maiores.
+- **Sinais:** `/v1/traces`, `/v1/metrics`, `/v1/logs`, com semântica de **sucesso parcial**: o receptor pode aceitar parte do lote e devolver quais itens foram rejeitados, com motivo. Monitore esse retorno; ele indica violação de esquema ou limite.
+- **Compressão:** gzip ou zstd, com ganho típico relevante em traces e logs.
+- **Batching:** lotes entre alguns milhares de spans e limites configurados por `max_queue_size`, `scheduled_delay` e `max_export_batch_size`. Lotes grandes demais aumentam latência e risco de perda em OOM.
+- **Retry:** backoff exponencial com jitter em `429`, `502`, `503`, `504`; **não** repetir `4xx` de esquema/autorização — falha permanente deve gerar alerta, não loop.
+- **Compatibilidade:** o Collector aceita receptores legados (Zipkin, Jaeger, OpenCensus) e converte para OTLP, permitindo migração gradual sem quebrar aplicações antigas.
+
+### 5.5 Collector
+
+**Agent (DaemonSet) — responsabilidades:** receber OTLP local, enriquecer com `k8sattributes` e `resourcedetection`, coletar métricas de nó/container, aplicar `memory_limiter` e `batch`, encaminhar ao gateway.
+
+```yaml
+apiVersion: opentelemetry.io/v1beta1
+kind: OpenTelemetryCollector
+metadata:
+  name: otel-agent
+  namespace: observability
+spec:
+  mode: daemonset
+  config:
+    receivers:
+      otlp:
+        protocols:
+          grpc: { endpoint: 0.0.0.0:4317 }
+          http: { endpoint: 0.0.0.0:4318 }
+    processors:
+      memory_limiter: { check_interval: 1s, limit_percentage: 80, spike_limit_percentage: 20 }
+      k8sattributes:
+        extract:
+          metadata: [k8s.namespace.name, k8s.pod.name, k8s.deployment.name, k8s.node.name]
+      batch: {}
+    exporters:
+      otlp:
+        endpoint: otel-gateway.observability.svc.cluster.local:4317
+        tls: { insecure: false }
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, k8sattributes, batch]
+          exporters: [otlp]
+        metrics:
+          receivers: [otlp]
+          processors: [memory_limiter, k8sattributes, batch]
+          exporters: [otlp]
+```
+
+**Gateway — responsabilidades:** autenticar a origem, validar/normalizar atributos, remover PII (`transform`/`redaction`), aplicar tail sampling, rotear por sinal e tenant, exportar com credencial única.
+
+```yaml
+  config:
+    receivers:
+      otlp:
+        protocols:
+          grpc: { endpoint: 0.0.0.0:4317 }
+          http: { endpoint: 0.0.0.0:4318 }
+    processors:
+      memory_limiter: { check_interval: 1s, limit_percentage: 75, spike_limit_percentage: 25 }
+      tail_sampling:
+        decision_wait: 15s
+        num_traces: 100000
+        policies:
+          - name: todos-os-erros
+            type: status_code
+            status_code: { status_codes: [ERROR] }
+          - name: latencia-alta
+            type: latency
+            latency: { threshold_ms: 1500 }
+          - name: base
+            type: probabilistic
+            probabilistic: { sampling_percentage: 10 }
+      batch: {}
+    exporters:
+      otlphttp:
+        endpoint: https://otlp.backend.example.com
+        headers: { x-api-key: "${env:BACKEND_API_KEY}" }
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, tail_sampling, batch]
+          exporters: [otlphttp]
+```
+
+**Três regras de operação do Collector**
+
+1. **Tail sampling exige afinidade por `trace_id`:** todas as spans de uma trace devem chegar ao mesmo pod. Com mais de uma réplica, use um nível de roteamento (`loadbalancing` exporter com `routing_key: traceid`) ou gateway em StatefulSet com consistência por trace. Sem isso, a decisão de amostragem fica incorreta.
+2. **`memory_limiter` sempre primeiro na pipeline**, com limite abaixo do request/limit do container; caso contrário, o OOMKill apaga a fila.
+3. **Fila persistente no gateway** (`sending_queue` com `storage: file_storage`) para sobreviver a reinício e a indisponibilidade do backend.
+
+---
+
+## 6. Diagrama Mermaid da arquitetura
+
+### 6.1 Visão consolidada
+
+```mermaid
+flowchart LR
+    subgraph K8S["Cluster Kubernetes"]
+        APP["Aplicações instrumentadas"]
+        OPR["OpenTelemetry Operator<br/>Instrumentation CR"]
+        AGT["Agent Collector<br/>DaemonSet por nó"]
+        GW["Gateway Collector<br/>Deployment HA"]
+        OPR -.->|"injeta SDK<br/>auto-instrumentação"| APP
+        APP -->|"OTLP gRPC :4317<br/>localhost / hostIP"| AGT
+        APP -.->|"OTLP gRPC :4317<br/>opcional"| GW
+        AGT -->|"OTLP gRPC :4317<br/>mTLS + NetworkPolicy"| GW
+    end
+    subgraph EXT["Ambientes sem agent"]
+        SRV["Serverless / PaaS / VM<br/>appliance / parceiro"]
+    end
+    SRV -->|"OTLP/HTTP :443<br/>TLS + token"| GW
+    GW -->|"OTLP + API key"| BE1["Backend APM / Tracing"]
+    GW -->|"OTLP"| BE2["Storage próprio / SIEM"]
+```
+
+### 6.2 Fluxo detalhado — agent em Kubernetes
+
+```mermaid
+sequenceDiagram
+    participant U as Desenvolvedor / PMO
+    participant O as OpenTelemetry Operator
+    participant P as Pod da aplicação
+    participant A as Agent DaemonSet
+    participant G as Gateway Collector
+    participant B as Backend
+    U->>O: aplica Instrumentation CR + labels no Deployment
+    O->>P: webhook injeta init container com SDK/agent
+    P->>A: exporta OTLP gRPC :4317 (rede do nó)
+    A->>A: k8sattributes + resourcedetection + memory_limiter
+    A->>G: OTLP gRPC :4317 com mTLS
+    G->>G: tail sampling (100% erros) + transform + roteamento
+    G->>B: OTLP :443 + API key única
+    B-->>G: sucesso parcial / erro de esquema
+    G-->>A: backpressure e retry
+```
+
+### 6.3 Fluxo detalhado — OTLP direto sem agent
+
+```mermaid
+flowchart TD
+    A["App serverless / VM / legado"] -->|"SDK OTLP/HTTP protobuf :443"| E["Endpoint regional<br/>/v1/traces · /v1/metrics · /v1/logs"]
+    E --> T{"TLS válido?"}
+    T -- não --> X["Rejeita conexão"]
+    T -- sim --> H{"Token / API key válidos<br/>e tenant autorizado?"}
+    H -- não --> R["401 / 403<br/>descarta + alerta de segurança"]
+    H -- sim --> N["Pipeline do gateway:<br/>validação de atributos, normalização, redaction"]
+    N --> S["Amostragem + roteamento por sinal e tenant"]
+    S --> D1["Backend A"]
+    S --> D2["Backend B"]
+```
+
+---
+
+## 7. Recomendações finais
+
+### Modelo alvo (híbrido, em três camadas)
+
+1. **SDK/OTLP como contrato único** em toda aplicação, independentemente de onde ela roda.
+2. **Agent em Kubernetes como padrão** para tudo que está no cluster — é onde o ganho de contexto, tail sampling e governança de credenciais é maior.
+3. **Gateway compartilhado como única porta externa**, incluindo o tráfego OTLP direto. Nenhuma aplicação fala com o backend final, salvo exceção formalmente aprovada e registrada.
+
+### Adoção em fases
+
+- **Fase 0 — Fundação:** definir convenção de nomes (`service.namespace` = domínio, `service.name` = serviço), catálogo de serviços, políticas de retenção e orçamento de cardinalidade. Sem isso, nenhuma das rotas escala.
+- **Fase 1 — Kubernetes:** Operator + DaemonSet + gateway; instrumentar 2 a 3 serviços piloto por linguagem predominante; medir overhead e taxa de descarte.
+- **Fase 2 — Superfície externa:** habilitar OTLP direto para serverless e VMs, com token por tenant, validação de atributos no gateway e alerta de serviço desconhecido.
+- **Fase 3 — Otimização:** tail sampling (100% erros, 100% latência acima do SLO, 5–10% de base), redaction de PII, roteamento multi-backend e FinOps de telemetria.
+
+### Decisão rápida por cenário
+
+- Aplicação no cluster, sem restrição de sidecar → **agent**.
+- Aplicação no cluster, mas time exige configuração própria → **sidecar**.
+- Serverless, PaaS, VM, appliance, parceiro → **OTLP direto** via gateway.
+- Legado sem build disponível → **agent com auto-instrumentação**; se não houver container, **OTLP via proxy dedicado**.
+- Necessidade de reter 100% dos erros → **obrigatoriamente agent + gateway com tail sampling**.
+
+### Anti-padrões a proibir explicitamente
+
+- Expor 4317/4318 na internet, mesmo com firewall.
+- Chave de escrita do backend embutida em imagem, repositório ou variável versionada.
+- OTLP/JSON em produção.
+- Collector sem `memory_limiter` e sem fila persistente.
+- `service.name` ausente ou divergente entre deploys do mesmo serviço.
+- Tail sampling em gateway com múltiplas réplicas sem roteamento por `trace_id`.
+- Enviar dados pessoais em `baggage` ou em nome de span.
+
+### Dimensionamento e operação
+
+- Trate os números de CPU/memória como **ponto de partida para benchmark**, não como valor final: agentes costumam operar na faixa de centenas de milicores por nó, e o gateway deve ser dimensionado por eventos/segundo medidos em carga real, com escala horizontal e HPA por CPU e por utilização de fila.
+- Monitore o pipeline como um serviço: taxa de spans recebidos, aceitos, descartados e com falha de exportação; utilização da fila; latência de exportação; erros 401/403 e de esquema. Um pipeline silencioso não é um pipeline saudável.
+- Defina SLI de telemetria: **≥ 99% dos spans gerados devem chegar ao backend**, com 100% dos spans de erro preservados. Sem esse indicador, a decisão de redução de custo fica cega.
+
+### Encerramento objetivo
+
+Para a maior parte das organizações, o caminho de menor risco é **agent em Kubernetes como padrão e OTLP direto como exceção governada**, com um único gateway aplicando contexto, autenticação, amostragem e roteamento. Isso entrega cobertura total sem abrir mão de consistência — e permite evoluir a estratégia de custo e de destinos sem tocar nas aplicações.
+
 ---
